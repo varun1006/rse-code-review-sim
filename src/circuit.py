@@ -5,6 +5,9 @@ import math
 from typing import Dict, Tuple
 import numpy as np
 
+_VALID_WAVEFORMS = ("dc_step", "sinusoidal", "square")
+_MAX_SIMULATION_STEPS = 10_000_000
+
 
 @dataclass(frozen=True)
 class SourceConfig:
@@ -14,18 +17,31 @@ class SourceConfig:
     amplitude_volt: float
     frequency_hz: float = 0.0
 
+    def __post_init__(self) -> None:
+        if self.waveform_type not in _VALID_WAVEFORMS:
+            raise ValueError(
+                f"Unsupported waveform type {self.waveform_type!r}; "
+                f"expected one of {_VALID_WAVEFORMS}."
+            )
+        if not math.isfinite(self.amplitude_volt):
+            raise ValueError("Source amplitude must be finite.")
+        if not math.isfinite(self.frequency_hz):
+            raise ValueError("Source frequency must be finite.")
+        if self.waveform_type != "dc_step" and self.frequency_hz <= 0.0:
+            raise ValueError(
+                f"{self.waveform_type} source requires a strictly positive frequency."
+            )
+        if self.waveform_type == "dc_step" and self.frequency_hz < 0.0:
+            raise ValueError("Frequency must be non-negative.")
+
     def evaluate(self, t: float) -> float:
         """Evaluate source voltage V(t) at time t in seconds."""
         if self.waveform_type == "dc_step":
             return self.amplitude_volt if t >= 0.0 else 0.0
         if self.waveform_type == "sinusoidal":
             return self.amplitude_volt * math.sin(2.0 * math.pi * self.frequency_hz * t)
-        if self.waveform_type == "square":
-            if self.frequency_hz <= 0.0:
-                raise ValueError("Square wave frequency must be positive.")
-            phase = (self.frequency_hz * t) % 1.0
-            return self.amplitude_volt if phase < 0.5 else -self.amplitude_volt
-        raise ValueError(f"Unsupported waveform type: {self.waveform_type}")
+        phase = (self.frequency_hz * t) % 1.0
+        return self.amplitude_volt if phase < 0.5 else -self.amplitude_volt
 
 
 @dataclass(frozen=True)
@@ -37,12 +53,12 @@ class CircuitParameters:
     capacitance_farad: float
 
     def __post_init__(self) -> None:
-        if self.resistance_ohm < 0.0:
-            raise ValueError("Resistance must be non-negative.")
-        if self.inductance_henry <= 0.0:
-            raise ValueError("Inductance must be strictly positive.")
-        if self.capacitance_farad <= 0.0:
-            raise ValueError("Capacitance must be strictly positive.")
+        if not (math.isfinite(self.resistance_ohm) and self.resistance_ohm >= 0.0):
+            raise ValueError("Resistance must be finite and non-negative.")
+        if not (math.isfinite(self.inductance_henry) and self.inductance_henry > 0.0):
+            raise ValueError("Inductance must be finite and strictly positive.")
+        if not (math.isfinite(self.capacitance_farad) and self.capacitance_farad > 0.0):
+            raise ValueError("Capacitance must be finite and strictly positive.")
 
     @property
     def resonant_frequency_hz(self) -> float:
@@ -58,6 +74,24 @@ class CircuitParameters:
         )
 
 
+def _validate_rk4_stability(params: CircuitParameters, dt: float) -> None:
+    """Ensure time step dt lies inside the explicit RK4 linear stability region."""
+    poles = np.roots(
+        [
+            1.0,
+            params.resistance_ohm / params.inductance_henry,
+            1.0 / (params.inductance_henry * params.capacitance_farad),
+        ]
+    )
+    z = dt * poles
+    amplification = np.abs(1.0 + z + (z**2) / 2.0 + (z**3) / 6.0 + (z**4) / 24.0)
+    if np.any(amplification > 1.0):
+        raise ValueError(
+            f"time_step_sec={dt:g} is numerically unstable for explicit RK4 "
+            f"(max |pole| = {np.max(np.abs(poles)):.3g} 1/s); reduce time_step_sec."
+        )
+
+
 def simulate_rlc(
     params: CircuitParameters,
     source: SourceConfig,
@@ -67,13 +101,31 @@ def simulate_rlc(
     initial_capacitor_voltage_volt: float = 0.0,
 ) -> Dict[str, np.ndarray]:
     """Integrate the series RLC state equations using 4th-order Runge-Kutta."""
+    if not (math.isfinite(duration_sec) and math.isfinite(time_step_sec)):
+        raise ValueError("Duration and time step must be finite.")
     if duration_sec <= 0.0 or time_step_sec <= 0.0:
         raise ValueError("Duration and time step must be strictly positive.")
     if time_step_sec >= duration_sec:
         raise ValueError("Time step must be smaller than simulation duration.")
+    if not (
+        math.isfinite(initial_current_amp)
+        and math.isfinite(initial_capacitor_voltage_volt)
+    ):
+        raise ValueError("Initial conditions must be finite.")
 
-    num_steps = int(math.floor(duration_sec / time_step_sec)) + 1
-    time = np.linspace(0.0, (num_steps - 1) * time_step_sec, num_steps)
+    ratio = duration_sec / time_step_sec
+    n_intervals = round(ratio)
+    if not math.isclose(ratio, n_intervals, rel_tol=1e-9):
+        raise ValueError("duration_sec must be an integer multiple of time_step_sec.")
+    if n_intervals > _MAX_SIMULATION_STEPS:
+        raise ValueError(
+            f"Simulation requires {n_intervals} steps, exceeding limit of {_MAX_SIMULATION_STEPS}."
+        )
+
+    _validate_rk4_stability(params, time_step_sec)
+
+    num_steps = n_intervals + 1
+    time = np.arange(num_steps, dtype=float) * time_step_sec
 
     v_cap = np.zeros(num_steps, dtype=float)
     current = np.zeros(num_steps, dtype=float)
@@ -83,14 +135,14 @@ def simulate_rlc(
     current[0] = initial_current_amp
     v_source[0] = source.evaluate(0.0)
 
-    r = params.resistance_ohm
-    l = params.inductance_henry
-    c = params.capacitance_farad
+    resistance = params.resistance_ohm
+    inductance = params.inductance_henry
+    capacitance = params.capacitance_farad
 
     def derivatives(t_val: float, state: Tuple[float, float]) -> Tuple[float, float]:
         vc_val, i_val = state
-        dvc_dt = i_val / c
-        di_dt = (source.evaluate(t_val) - r * i_val - vc_val) / l
+        dvc_dt = i_val / capacitance
+        di_dt = (source.evaluate(t_val) - resistance * i_val - vc_val) / inductance
         return dvc_dt, di_dt
 
     dt = time_step_sec
@@ -120,7 +172,10 @@ def simulate_rlc(
         )
         v_source[idx + 1] = source.evaluate(time[idx + 1])
 
-    v_res = r * current
+    if not (np.all(np.isfinite(v_cap)) and np.all(np.isfinite(current))):
+        raise FloatingPointError("Non-finite values encountered during RK4 integration.")
+
+    v_res = resistance * current
     v_ind = v_source - v_res - v_cap
 
     return {
