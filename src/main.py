@@ -4,7 +4,8 @@ import argparse
 import csv
 import json
 from pathlib import Path
-from typing import Any, Dict
+import sys
+from typing import Any, Dict, Mapping, Optional, Sequence
 
 import matplotlib
 
@@ -15,10 +16,24 @@ import numpy as np
 from src.circuit import CircuitParameters, SourceConfig, simulate_rlc
 
 
+class ConfigError(ValueError):
+    """Raised when the JSON configuration file is missing required fields or malformed."""
+
+
+def _require(section: Mapping[str, Any], key: str, where: str) -> Any:
+    try:
+        return section[key]
+    except KeyError:
+        raise ConfigError(f"Missing required config key '{where}.{key}'.") from None
+
+
 def load_config(config_path: Path) -> Dict[str, Any]:
     """Read and parse simulation configuration from a JSON file."""
     with config_path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ConfigError("Top-level configuration must be a JSON object.")
+    return data
 
 
 def write_csv(output_path: Path, results: Dict[str, np.ndarray]) -> None:
@@ -89,7 +104,7 @@ def write_plot(
     plt.close(fig)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Simulate a series RLC circuit.")
     parser.add_argument(
         "--config",
@@ -103,46 +118,55 @@ def parse_args() -> argparse.Namespace:
         default=Path("output"),
         help="Directory where output CSV and PNG files will be written.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
-    raw_cfg = load_config(args.config)
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    try:
+        raw_cfg = load_config(args.config)
 
-    params = CircuitParameters(
-        resistance_ohm=float(raw_cfg["resistance_ohm"]),
-        inductance_henry=float(raw_cfg["inductance_henry"]),
-        capacitance_farad=float(raw_cfg["capacitance_farad"]),
-    )
+        params = CircuitParameters(
+            resistance_ohm=float(_require(raw_cfg, "resistance_ohm", "root")),
+            inductance_henry=float(_require(raw_cfg, "inductance_henry", "root")),
+            capacitance_farad=float(_require(raw_cfg, "capacitance_farad", "root")),
+        )
 
-    src_cfg = raw_cfg["source"]
-    source = SourceConfig(
-        waveform_type=str(src_cfg["type"]),
-        amplitude_volt=float(src_cfg["amplitude_volt"]),
-        frequency_hz=float(src_cfg.get("frequency_hz", 0.0)),
-    )
+        src_cfg = _require(raw_cfg, "source", "root")
+        if not isinstance(src_cfg, Mapping):
+            raise ConfigError("'source' must be a JSON object.")
+        source = SourceConfig(
+            waveform_type=str(_require(src_cfg, "type", "source")),
+            amplitude_volt=float(_require(src_cfg, "amplitude_volt", "source")),
+            frequency_hz=float(src_cfg.get("frequency_hz", 0.0)),
+        )
 
-    sim_cfg = raw_cfg["simulation"]
-    results = simulate_rlc(
-        params=params,
-        source=source,
-        duration_sec=float(sim_cfg["duration_sec"]),
-        time_step_sec=float(sim_cfg["time_step_sec"]),
-        initial_current_amp=float(sim_cfg.get("initial_current_amp", 0.0)),
-        initial_capacitor_voltage_volt=float(
-            sim_cfg.get("initial_capacitor_voltage_volt", 0.0)
-        ),
-    )
+        sim_cfg = _require(raw_cfg, "simulation", "root")
+        if not isinstance(sim_cfg, Mapping):
+            raise ConfigError("'simulation' must be a JSON object.")
+        results = simulate_rlc(
+            params=params,
+            source=source,
+            duration_sec=float(_require(sim_cfg, "duration_sec", "simulation")),
+            time_step_sec=float(_require(sim_cfg, "time_step_sec", "simulation")),
+            initial_current_amp=float(sim_cfg.get("initial_current_amp", 0.0)),
+            initial_capacitor_voltage_volt=float(
+                sim_cfg.get("initial_capacitor_voltage_volt", 0.0)
+            ),
+        )
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = args.output_dir / "waveforms.csv"
-    png_path = args.output_dir / "circuit_response.png"
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = args.output_dir / "waveforms.csv"
+        png_path = args.output_dir / "circuit_response.png"
 
-    write_csv(csv_path, results)
-    write_plot(png_path, results, params)
-    print(f"Simulation complete. Wrote {csv_path} and {png_path}.")
+        write_csv(csv_path, results)
+        write_plot(png_path, results, params)
+        print(f"Simulation complete. Wrote {csv_path} and {png_path}.")
+        return 0
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
